@@ -564,11 +564,11 @@ skynet.start(function()
   local ok, err = pcall(function()
     local driver = require "skynet.db.mysql"
     mysql = driver.connect {
-      host = skynet.getenv "mysql_host" or "127.0.0.1",
-      port = tonumber(skynet.getenv "mysql_port") or 3306,
-      database = skynet.getenv "mysql_db" or "khuzur",
-      user = skynet.getenv "mysql_user",
-      password = skynet.getenv "mysql_password",
+      host = os.getenv("DB_HOST") or skynet.getenv "mysql_host" or "127.0.0.1",
+      port = tonumber(os.getenv("DB_PORT") or skynet.getenv "mysql_port") or 3306,
+      database = os.getenv("DB_NAME") or skynet.getenv "mysql_db" or "khuzur",
+      user = os.getenv("DB_USER") or skynet.getenv "mysql_user",
+      password = os.getenv("DB_PASSWORD") or skynet.getenv "mysql_password",
       max_packet_size = 1024 * 1024,
       charset = 'utf8mb4',
     }

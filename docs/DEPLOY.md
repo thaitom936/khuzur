@@ -110,7 +110,17 @@ redis_port = 6379
 redis_db = 1
 ```
 
-含服务器密码的本地配置修改不要提交到 Git。更新代码前检查配置冲突，不用 `git reset --hard` 覆盖它们。
+生产服务器建议把 MySQL 连接参数放入 `server/.env`，这些值优先于 `etc/config`，避免拉代码时覆盖实际库名和密码：
+
+```dotenv
+DB_HOST=127.0.0.1
+DB_PORT=3306
+DB_NAME=khuzur
+DB_USER=khuzur
+DB_PASSWORD='与上述业务账户一致的密码'
+```
+
+已有服务器保留实际使用的库名和账户，不照抄示例改库。`.env` 是 `/bin/sh` 配置，密码等值含特殊字符时必须正确引用。私有配置不提交到 Git。
 
 ```bash
 sudo systemctl restart mysql redis-server
@@ -122,7 +132,7 @@ sudo ss -lntp | grep -E ':(3306|33060|6379)\b'
 
 MySQL 命令会提示输入密码，预期返回 `1`；Redis 预期返回 `PONG`。确认数据库只在回环地址监听，再继续启动游戏。后端第一次成功连接 MySQL 时自动创建所需表，不需要额外导入建表 SQL；视频金币计费版另外自动创建 `rtc_charge` 扣费流水表，需要 MySQL 正常连接才能扣费。
 
-以后更换 MySQL 密码时，需要同时修改数据库账户和游戏配置，仅改 `mysql_password` 不会更改数据库中的密码。
+以后更换 MySQL 密码时，需要同时修改数据库账户和 `.env` 中的 `DB_PASSWORD`；仅改配置不会更改数据库中的密码。
 
 这是新库部署。如需保留旧服务器玩家、战绩和会话，切换前应停止旧服写入，备份并恢复 MySQL 与 Redis 数据，再启动新服。不要删除数据库数据目录或清空 Redis。
 
@@ -143,7 +153,7 @@ AGORA_APP_CERTIFICATE=你的Primary_Certificate
 AGORA_TOKEN_PORT=9760
 ```
 
-启用该项目的 Certificate / Token 鉴权。证书只放在服务端，不提交 Git、不写入 APK。Agora、R2 和聊天管理员参数都使用同一个 `.env`；R2 参数与私有存储桶设置见 [聊天配置](CHAT.md)。已有旧 `.env.rtc`、`.env.chat` 时，先保留其中的已填值并合并到 `.env`，不要用空模板覆盖。数据库连接仍使用 `etc/config`。
+启用该项目的 Certificate / Token 鉴权。证书只放在服务端，不提交 Git、不写入 APK。MySQL、Agora、R2 和聊天管理员参数都使用同一个 `.env`；R2 参数与私有存储桶设置见 [聊天配置](CHAT.md)。已有旧 `.env.rtc`、`.env.chat` 时，先保留其中的已填值并合并到 `.env`，不要用空模板覆盖。MySQL 未配置 `.env` 覆盖值时继续使用 `etc/config`。
 
 通过 `run.sh` 启动时，会同时启动仅监听 `127.0.0.1:9760` 的 Python Token 服务。直接运行 Skynet 二进制不会启动 Token 服务。媒体由 Agora 云服务传输，游戏服务器负责牌桌权限校验和签发 Token。
 
