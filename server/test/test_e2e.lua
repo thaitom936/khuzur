@@ -78,6 +78,7 @@ function Client:handlePush(msg)
     if msg.hand then self.hand = msg.hand end
   elseif msg.push == "round_start" or msg.push == "exchange_result" then
     self.hand = msg.hand
+    if msg.push == "round_start" then self.decided = false end
   elseif msg.push == "played" and msg.seat == self.you then
     for i, c in ipairs(self.hand) do
       if c == msg.card then
@@ -91,8 +92,14 @@ end
 --- On our turn, act; playing tries hand cards until the engine accepts one.
 function Client:act(phase)
   if phase == "deciding" then
+    -- Everyone decides at the same time and the turn push is repeated after
+    -- each decision, so decide once per round; a push read late may find the
+    -- phase already over.
+    if self.decided then return end
+    self.decided = true
     local r = self:call { cmd = "decide", play = true }
-    check(not r.err, self.name .. " decide: " .. tostring(r.err))
+    check(not r.err or r.err == "wrong_phase" or r.err == "already_decided",
+      self.name .. " decide: " .. tostring(r.err))
   elseif phase == "navsh" then
     local r = self:call { cmd = "take_trump", card = self.hand[1] }
     if r.err then
@@ -119,7 +126,7 @@ function Client:playUntilGameEnd()
     local msg, queued = self:next()
     check(msg, self.name .. " connection closed mid-game")
     if not queued then self:handlePush(msg) end
-    if msg.push == "turn" and msg.seat == self.you then
+    if msg.push == "turn" and (msg.seat == self.you or msg.phase == "deciding") then
       self:act(msg.phase)
     elseif msg.push == "game_end" then
       return msg

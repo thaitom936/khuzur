@@ -29,11 +29,12 @@ testdata/rules/         共享规则用例（Dart/Lua 各跑一遍保持一致�
 ## 常用命令
 
 ```sh
-# 规则用例（Lua，本机可跑）
-lua5.4 server/test/run_rules.lua            # 仓库根目录执行
+# 全部单元测试（规则引擎 + 各服务逻辑，不需要数据库和网络）
+server/test/run_unit.sh
 
-# 服务端 e2e（登录/匹配/好友房/整场牌局）
-cd server && redis-cli -n 2 flushdb && ./skynet/skynet etc/config.test
+# 服务端 e2e（登录/匹配/好友房/整场牌局/机器人房），需要本机 Redis 和 MySQL
+# 注意：会清空 Redis db2 和 MySQL 的 khuzur 库，只能对本地测试库执行
+MYSQL_ROOT_PASSWORD=本地root密码 server/test/run_e2e.sh
 
 # 启动开发服（前台）
 cd server && ./run.sh
@@ -103,3 +104,42 @@ WebSocket 文本帧，JSON。请求 `{seq, cmd, ...}`，响应 `{seq, cmd, err?,
 - 等级积分：user_stat.rating，5 档（0/100/300/700/1500 起），胜 +20/16/12/10/8，
   负 -0/2/4/6/8（见 db.lua LEVELS）；排行榜改按积分（redis rank:rating）
 - 客户端：好友入口暂时隐藏（代码保留）；资料与排行显示 Lv/积分
+
+## 用户数据内存化（2026-12-10）
+
+- `service/db.lua` 把用户（昵称、语言、金币、场次、胜场、积分）放在内存：首次用到时从
+  MySQL 读一次，之后读写都在内存，改动每 `db_flush_interval`（默认 5 秒）批量写回，
+  `db_cache_idle`（默认 300 秒）没人用到的用户从内存移除
+- 进程崩溃或被杀最多丢最近一个间隔的改动；计划内重启前可先执行
+  `echo 'call .db "flush"' | nc 127.0.0.1 9600` 立即写回
+- 例外：新建账号、视频扣费（`rtc_charge` 的流水和余额）、对局记录仍然立即写库
+- 不要直接改 MySQL 里在线用户的 `user` / `user_stat` 行，下一次写回会覆盖；
+  要改先让用户下线超过 5 分钟，或停服后再改
+- 好友关系仍然直接读写 MySQL（入口目前隐藏）；排行榜昵称改为一次 `MGET`
+- 注意：`server/test/*_wss_test.py` 和 `rtc_billing_e2e.py` 写死连接线上
+  `kzur.sdg8888.com`，本地验证不要直接运行
+
+## 连接与大厅（2026-12-11）
+
+- `ws_host`：监听地址，默认 `0.0.0.0`；线上由 nginx 转发 WSS 时改成 `127.0.0.1`，
+  外部就只能经 nginx 连接（改之前确认没有客户端还在用 `ws://IP:9601` 直连）
+- `ws_idle_timeout`（默认 90 秒）：这么久没收到任何消息的连接由 agent 关闭并标记离线；
+  客户端每 20 秒 ping 一次。`ws_rate_max`（默认 100）：一秒内请求数超过即断开
+- 非法 JSON 返回 `bad_request` 不断线；超大帧等库内部错误断线后会补做离线清理
+- 大厅 `room_list` 由 hub 缓存 1 秒，房间创建、关闭、进出时立即失效；
+  好友在线状态改为一次 `presence` 批量查询
+- 客户端 `net_client.dart`：ping 超时即视为断线并进入重连（此前会一直挂在死连接上）
+- 好友、建号、对局记录的 SQL 出错现在会报错并记日志，不再静默当作成功
+
+## 测试与 CI（2026-12-11）
+
+- `.github/workflows/ci.yml`：推送到 main 或提 PR 时运行。server 任务编译 skynet，
+  跑 `run_unit.sh` 和 `run_e2e.sh`（Redis、MySQL 用任务内的临时容器）；
+  app 任务跑 `flutter analyze`（暂时只有 error 才失败）和 `flutter test`
+- `test_e2e.lua` 的测试客户端已适配"同时表态"：deciding 阶段每局表态一次，
+  不再只在 `turn.seat` 是自己时才行动
+- `*_wss_test.py` 连的是线上服务器，不进 CI，只在部署后手动执行
+- 俱乐部聊天记录存在客户端本地（`chat_history_store.dart`，每频道最近 300 条，
+  用 shared_preferences）；大厅和牌桌聊天不存。打开频道时先显示本地记录，
+  再向服务端补最近 100 条范围内的新消息和删除状态；退出或被踢出俱乐部、
+  切换服务器地址时清除

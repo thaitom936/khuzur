@@ -1,0 +1,89 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 2s
+          --health-timeout 3s --health-retries 30
+      mysql:
+        image: mysql:8.0
+        env:
+          # Throwaway credentials for this job only; they match etc/config.test.
+          MYSQL_ROOT_PASSWORD: ci_root
+          MYSQL_DATABASE: khuzur
+          MYSQL_USER: khuzur
+          MYSQL_PASSWORD: khuzur_dev_2026
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -pci_root" --health-interval 2s
+          --health-timeout 5s --health-retries 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y autoconf ffmpeg python3-pil python3-boto3 redis-tools mysql-client
+
+      - name: Skynet revision
+        id: skynet
+        run: echo "sha=$(git rev-parse HEAD:server/skynet)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache skynet build
+        uses: actions/cache@v4
+        with:
+          path: server/skynet
+          key: skynet-${{ runner.os }}-${{ steps.skynet.outputs.sha }}
+
+      - name: Build skynet
+        run: make -C server/skynet linux -j4
+
+      - name: Unit tests
+        run: server/test/run_unit.sh
+
+      - name: Database account for the skynet driver
+        # The driver only speaks mysql_native_password.
+        run: |
+          MYSQL_PWD=ci_root mysql --protocol=TCP -h 127.0.0.1 -u root -e "
+            ALTER USER 'khuzur'@'%' IDENTIFIED WITH mysql_native_password BY 'khuzur_dev_2026';
+            GRANT ALL PRIVILEGES ON khuzur.* TO 'khuzur'@'%';"
+
+      - name: End-to-end tests
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root
+        run: server/test/run_e2e.sh
+
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      # Only analyzer errors fail the build for now; warnings and hints are
+      # still printed.
+      - run: flutter analyze --no-fatal-infos --no-fatal-warnings
+      - run: flutter test
