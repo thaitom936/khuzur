@@ -21,6 +21,7 @@ import 'chat_camera_screen.dart';
 import 'chat_composer.dart';
 import 'chat_controller.dart';
 import 'chat_emoji_picker.dart';
+import 'chat_history_store.dart';
 import 'chat_media_preview.dart';
 import 'chat_voice_controller.dart';
 
@@ -71,8 +72,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final savedOffset = chatSession.chatScrollOffsets[widget.channel] ?? 0;
     WidgetsBinding.instance.addObserver(this);
     voice.addListener(_voiceChanged);
-    chat = ChatController(context.read<Session>().client, widget.channel)
-      ..addListener(_changed);
+    // Club chat outlives the server's short memory, so it is kept on the
+    // device; lobby and table chat are not.
+    final uid = session.user?.uid;
+    chat = ChatController(
+      session.client,
+      widget.channel,
+      historyKey: uid != null && widget.channel.startsWith('club:')
+          ? ChatHistoryStore.key(uid, widget.channel)
+          : null,
+    )..addListener(_changed);
     unawaited(
       chat.open().then((_) {
         if (!mounted) return;

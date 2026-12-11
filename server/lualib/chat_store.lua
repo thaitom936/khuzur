@@ -1,4 +1,6 @@
--- Durable chat and minimal club membership. Called under the existing DB queue.
+-- Durable club membership, moderation and media records. Called under the existing DB queue.
+-- Messages themselves live in the chat service's memory (chat_buffer); chat_messages only
+-- archives the ones that were reported.
 local json=require 'json'
 local M={}
 M.schema={
@@ -104,16 +106,21 @@ function M.new(getmysql,quote)
   else return nil,'bad_request' end
   return S.club_info(uid,id)
  end
- function S.chat_member(uid,id) local m=member(uid);return m and m.club_id==id and m or nil end
- function S.chat_blocked(uid,target) return #q(('SELECT uid FROM chat_blocks WHERE uid=%d AND target_uid=%d'):format(uid,target))>0 end
+ function S.chat_member(uid) return member(uid) end
+ function S.chat_block_list(uid)
+  local out={}
+  for _,row in ipairs(q(('SELECT target_uid FROM chat_blocks WHERE uid=%d'):format(uid))) do out[#out+1]=row.target_uid end
+  return out
+ end
  function S.chat_block(uid,target,on)
   if not integer(target) or target==uid or type(on)~='boolean' then return nil,'bad_request' end
   if on then q(('INSERT IGNORE INTO chat_blocks VALUES(%d,%d)'):format(uid,target))
   else q(('DELETE FROM chat_blocks WHERE uid=%d AND target_uid=%d'):format(uid,target)) end
   return {ok=true}
  end
- function S.chat_muted(uid,channel)
-  return #q(('SELECT uid FROM chat_mutes WHERE uid=%d AND channel=%s AND until_at>%d'):format(uid,quote(channel),os.time()))>0
+ function S.chat_mute_until(uid,channel)
+  local row=q(('SELECT until_at FROM chat_mutes WHERE uid=%d AND channel=%s'):format(uid,quote(channel)))[1]
+  return row and row.until_at or 0
  end
  function S.chat_mute(actor,channel,target,seconds)
   if not integer(target) or target==actor or type(seconds)~='number' or seconds%1~=0 or seconds<0 or seconds>86400 then return nil,'bad_request' end
@@ -127,57 +134,25 @@ function M.new(getmysql,quote)
   if row and row.metadata then row.details=json.decode(row.metadata);row.metadata=nil end
   return row
  end
- local function wire(row)
-  row.deleted=row.deleted_at~=nil
-  if row.deleted then row.body='';row.media_id=nil
-  elseif row.media_id then
-   local f=media(row.media_id)
-   if f then
-    row.media={id=f.id,kind=f.kind,mime=f.mime,size=f.size,expires_at=f.expires_at,
-     expired=f.expires_at<=os.time() or f.status=='deleted',duration=f.details and f.details.duration,width=f.details and f.details.width,height=f.details and f.details.height,
-     thumbnail=f.details and f.details.thumb_key~=nil}
-   end
-  end
-  return row
+ --- Binds a verified upload to the message being sent and returns its public description.
+ function S.chat_media_attach(uid,channel,id)
+  local f=media(id)
+  if not f or f.uid~=uid or f.channel~=channel or f.status~='ready' or f.expires_at<=os.time() then return nil,'media_not_ready' end
+  q('UPDATE chat_media SET status=\'attached\' WHERE id='..quote(id))
+  local d=f.details or {}
+  return {id=f.id,kind=f.kind,mime=f.mime,size=f.size,expires_at=f.expires_at,duration=d.duration,width=d.width,height=d.height,thumbnail=d.thumb_key~=nil}
  end
- function S.chat_get(id) if not integer(id) then return nil end;return q(('SELECT * FROM chat_messages WHERE id=%d'):format(id))[1] end
- function S.chat_history(uid,channel,before,after)
-  if before~=nil and not integer(before) or after~=nil and (type(after)~='number' or after%1~=0 or after<0) then return nil,'bad_request' end
-  local range=before and (' AND m.id<'..before) or after and (' AND m.id>'..after) or ''
-  local rows=q(('SELECT m.* FROM chat_messages m WHERE m.channel=%s%s AND NOT EXISTS(SELECT 1 FROM chat_blocks b WHERE b.uid=%d AND b.target_uid=m.uid) ORDER BY m.id %s LIMIT 50'):format(quote(channel),range,uid,after and 'ASC' or 'DESC'))
-  for _,row in ipairs(rows) do wire(row) end
-  if not after then local out={};for i=#rows,1,-1 do out[#out+1]=rows[i] end;rows=out end
-  return {messages=rows,has_more=#rows==50}
+ function S.chat_delete_log(actor,channel,id,mediaId)
+  if mediaId and media(mediaId) then q('UPDATE chat_media SET status=\'deleted\' WHERE id='..quote(mediaId)) end
+  q(('INSERT INTO chat_moderation(channel,actor_uid,target_id,action,created_at) VALUES(%s,%d,%d,\'delete\',%d)'):format(quote(channel),actor,id,os.time()))
+  return true
  end
- function S.chat_send(uid,name,channel,nonce,body,mediaId)
-  if type(nonce)~='string' or #nonce<8 or #nonce>64 or not nonce:match('^[%w%-]+$') or not text(body,500) then return nil,'chat_bad_message' end
-  local old=q(('SELECT * FROM chat_messages WHERE channel=%s AND uid=%d AND nonce=%s'):format(quote(channel),uid,quote(nonce)))[1]
-  if old then
-   if old.body~=body or old.media_id~=mediaId then return nil,'chat_nonce_conflict' end
-   return {message=wire(old),duplicate=true}
-  end
-  if S.chat_muted(uid,channel) then return nil,'chat_muted' end
-  if mediaId then
-   local f=media(mediaId)
-   if not f or f.uid~=uid or f.channel~=channel or f.status~='ready' or f.expires_at<=os.time() then return nil,'media_not_ready' end
-  elseif body:match('^%s*$') then return nil,'chat_bad_message' end
-  q('START TRANSACTION')
-  local r=q(('INSERT INTO chat_messages(channel,uid,name,nonce,body,media_id,created_at) VALUES(%s,%d,%s,%s,%s,%s,%d)'):format(quote(channel),uid,quote(name),quote(nonce),quote(body),mediaId and quote(mediaId) or 'NULL',os.time()))
-  if mediaId then q('UPDATE chat_media SET status=\'attached\' WHERE id='..quote(mediaId)) end
-  q('COMMIT')
-  return {message=wire(S.chat_get(r.insert_id))}
- end
- function S.chat_delete(actor,id,moderator)
-  local row=S.chat_get(id);if not row then return nil,'chat_not_found' end
-  if row.uid~=actor and not moderator then return nil,'chat_forbidden' end
-  q(('UPDATE chat_messages SET deleted_at=%d WHERE id=%d'):format(os.time(),id))
-  if row.media_id then q('UPDATE chat_media SET status=\'deleted\' WHERE id='..quote(row.media_id)) end
-  q(('INSERT INTO chat_moderation(channel,actor_uid,target_id,action,created_at) VALUES(%s,%d,%d,\'delete\',%d)'):format(quote(row.channel),actor,id,os.time()))
-  return {id=id,channel=row.channel}
- end
- function S.chat_report(uid,id,reason)
-  if not S.chat_get(id) or not text(reason or '',300) then return nil,'bad_request' end
-  q(('INSERT IGNORE INTO chat_reports(message_id,uid,reason,created_at) VALUES(%d,%d,%s,%d)'):format(id,uid,quote(reason or ''),os.time()))
+ --- m is the reported message as the chat service holds it; it is archived with the report.
+ function S.chat_report(uid,m,reason)
+  if type(m)~='table' or not integer(m.id) or not text(reason or '',300) then return nil,'bad_request' end
+  local mediaId=m.media and m.media.id
+  q(('INSERT IGNORE INTO chat_messages(id,channel,uid,name,nonce,body,media_id,created_at) VALUES(%d,%s,%d,%s,%s,%s,%s,%d)'):format(m.id,quote(m.channel),m.uid,quote(m.name),quote(m.nonce),quote(m.body),mediaId and quote(mediaId) or 'NULL',m.created_at))
+  q(('INSERT IGNORE INTO chat_reports(message_id,uid,reason,created_at) VALUES(%d,%d,%s,%d)'):format(m.id,uid,quote(reason or ''),os.time()))
   return {ok=true}
  end
  function S.chat_reports(uid)

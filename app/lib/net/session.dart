@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import '../chat/chat_history_store.dart';
 import 'net_client.dart';
 
 /// Override with --dart-define=SERVER_URL=ws://localhost:9601/ws.
@@ -69,6 +70,8 @@ class Session extends ChangeNotifier {
     user = null;
     chatDrafts.clear();
     chatScrollOffsets.clear();
+    // Saved chat belongs to the previous server's users and message ids.
+    await ChatHistoryStore.clear();
     notifyListeners();
   }
 

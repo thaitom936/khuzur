@@ -2,6 +2,8 @@ local skynet=require 'skynet'
 require 'skynet.manager'
 local queue=require 'skynet.queue'()
 local media=require 'chat_media'
+-- Messages are kept only here, in memory; clients hold their own history.
+local buffer=require 'chat_buffer'.new(100,os.time()*1000)
 local function newInviteToken()
  local source=io.open('/dev/urandom','rb');if not source then return nil end
  local bytes=source:read(16);source:close()
@@ -10,6 +12,40 @@ local function newInviteToken()
 end
 local CMD={};local subscriptions={};local rates={}
 local function db(cmd,...) return skynet.call('.db','lua',cmd,...) end
+-- Permission cache. Club membership, mutes and blocks change only through this
+-- service, which updates or drops the entry on every change, so entries do not
+-- expire by time. A lookup that overlaps a change (epoch moved) is not stored.
+local members,mutes,blocks={},{},{};local epoch=0
+local function member(uid)
+ local m=members[uid]
+ if m==nil then
+  local e=epoch;local row,err=db('chat_member',uid)
+  if err then return nil end
+  m=row or false;if e==epoch then members[uid]=m end
+ end
+ return m or nil
+end
+local function muted(uid,scope)
+ local m=mutes[uid];if not m then m={};mutes[uid]=m end
+ local untilAt=m[scope]
+ if not untilAt then
+  local e=epoch;local value,err=db('chat_mute_until',uid,scope)
+  untilAt=value or 0;if not err and e==epoch then m[scope]=untilAt end
+ end
+ return untilAt>os.time()
+end
+local function blocked(uid)
+ local b=blocks[uid]
+ if not b then
+  local e=epoch;local list,err=db('chat_block_list',uid);b={}
+  for _,target in ipairs(list or {}) do b[target]=true end
+  if not err and e==epoch then blocks[uid]=b end
+ end
+ return b
+end
+local function forget(uid) if uid~=nil then members[uid]=nil end;epoch=epoch+1 end
+local function text(s,max) return type(s)=='string' and #s<=max*4 and utf8.len(s) and utf8.len(s)<=max end
+local function integer(v) return type(v)=='number' and v%1==0 and v>=1 and v<=9007199254740991 end
 local function admin(uid)
  for n in (os.getenv('CHAT_ADMIN_UIDS') or ''):gmatch('%d+') do if tonumber(n)==uid then return true end end
  return false
@@ -21,7 +57,8 @@ local function authorize(uid,agent,fd,scope,posting)
  local kind,id=scope:match('^(%a+):([%w_%-]+)$');local mod=admin(uid);local write=true
  if kind=='lobby' and (id=='en' or id=='mn' or id=='zh' or id=='ru') then
  elseif kind=='club' and id:match('^%d+$') and scope=='club:'..tonumber(id) then
-  local m=db('chat_member',uid,tonumber(id));if not m and not mod then return nil,'club_not_member' end;mod=mod or m.role=='owner'
+  local m=member(uid);if m and m.club_id~=tonumber(id) then m=nil end
+  if not m and not mod then return nil,'club_not_member' end;mod=mod or m.role=='owner'
  elseif kind=='table' then
   local grant=skynet.call('.hub','lua','chat_table',uid,agent,fd,scope)
   if not grant and not mod then return nil,'chat_forbidden' end
@@ -29,16 +66,27 @@ local function authorize(uid,agent,fd,scope,posting)
   if posting and not write then return nil,'chat_read_only' end
   mod=mod or (grant and grant.moderator)
  else return nil,'chat_bad_channel' end
- if posting and db('chat_muted',uid,scope) then return nil,'chat_muted' end
- return {channel=scope,moderator=mod,media=true,admin=admin(uid),write=write and not db('chat_muted',uid,scope)}
+ local silenced=muted(uid,scope)
+ if posting and silenced then return nil,'chat_muted' end
+ return {channel=scope,moderator=mod,media=true,admin=admin(uid),write=write and not silenced}
 end
 local function push(uid,msg) skynet.send('.hub','lua','push_to',uid,msg) end
+-- Lobby and club readers are checked against the cache; only table channels ask
+-- the room, since seats and spectators change without passing through here.
+local function reader(uid,s,scope)
+ local kind,id=scope:match('^(%a+):(.+)$')
+ if kind=='lobby' then return true end
+ if kind=='club' then local m=member(uid);return m and m.club_id==tonumber(id) or admin(uid) end
+ if skynet.call('.hub','lua','chat_table',uid,s.agent,s.fd,scope) then return true end
+ return admin(uid) and current(uid,s.agent,s.fd)
+end
+-- Delivered to the subscribed connection itself; the agent drops it if that
+-- connection has closed.
 local function broadcast(scope,msg)
  msg.channel=scope
  for uid,s in pairs(subscriptions[scope] or {}) do
-  local grant=authorize(uid,s.agent,s.fd,scope,false)
-  if not grant then subscriptions[scope][uid]=nil;push(uid,{push='chat_closed',channel=scope})
-  elseif not msg.message or not db('chat_blocked',uid,msg.message.uid) then push(uid,msg) end
+  if not reader(uid,s,scope) then subscriptions[scope][uid]=nil;push(uid,{push='chat_closed',channel=scope})
+  elseif not msg.message or not blocked(uid)[msg.message.uid] then skynet.send(s.agent,'lua','push',s.fd,msg) end
  end
 end
 local function limit(uid,kind,max,window)
@@ -47,10 +95,11 @@ local function limit(uid,kind,max,window)
  if r.count>=max then return false end;r.count=r.count+1;return true
 end
 function CMD.offline(uid,agent,fd)
- for _,members in pairs(subscriptions) do local s=members[uid];if s and s.agent==agent and s.fd==fd then members[uid]=nil end end
+ for _,subscribers in pairs(subscriptions) do local s=subscribers[uid];if s and s.agent==agent and s.fd==fd then subscribers[uid]=nil end end
+ members[uid]=nil;mutes[uid]=nil;blocks[uid]=nil
  return true
 end
-function CMD.close(scope) broadcast(scope,{push='chat_closed'});subscriptions[scope]=nil;return true end
+function CMD.close(scope) broadcast(scope,{push='chat_closed'});subscriptions[scope]=nil;buffer.close(scope);return true end
 function CMD.request(uid,name,agent,fd,msg)
  if not current(uid,agent,fd) then return nil,'chat_forbidden' end
  local cmd=msg.cmd
@@ -58,29 +107,31 @@ function CMD.request(uid,name,agent,fd,msg)
  elseif cmd=='club_info' then return db(cmd,uid,msg.id)
  elseif cmd=='club_create' then
   if not limit(uid,'clubs',3,3600) then return nil,'chat_rate_limit' end
-  return db(cmd,uid,msg.name,msg.description)
+  local result,err=db(cmd,uid,msg.name,msg.description);forget(uid);return result,err
  elseif cmd=='club_invite_create' then
   if not limit(uid,'club_invites',20,3600) then return nil,'chat_rate_limit' end
   local token=newInviteToken();if not token then return nil,'chat_unavailable' end
   return db(cmd,uid,msg.id,token)
  elseif cmd=='club_invite_info' or cmd=='club_join' then
   if not limit(uid,'club_invite_checks',30,60) then return nil,'chat_rate_limit' end
-  return db(cmd,uid,msg.token)
+  local result,err=db(cmd,uid,msg.token);forget(uid);return result,err
  elseif cmd=='club_leave' then
-  local result,err=db(cmd,uid)
+  local result,err=db(cmd,uid);forget(uid)
   if result then
    local scope='club:'..result.club_id;if subscriptions[scope] then subscriptions[scope][uid]=nil end
    push(uid,{push='chat_closed',channel=scope})
   end
   return result,err
  elseif cmd=='club_manage' then
-  local result,err=db(cmd,uid,msg.id,msg.action,msg.target,msg.value)
+  local result,err=db(cmd,uid,msg.id,msg.action,msg.target,msg.value);forget(uid);forget(msg.target)
   if result and msg.action=='kick' then
    local scope='club:'..msg.id;if subscriptions[scope] then subscriptions[scope][msg.target]=nil end
    push(msg.target,{push='chat_closed',channel=scope})
   end
   return result,err
- elseif cmd=='chat_block' then return db(cmd,uid,msg.target,msg.on)
+ elseif cmd=='chat_block' then
+  local result,err=db(cmd,uid,msg.target,msg.on);blocks[uid]=nil;epoch=epoch+1
+  return result,err
  elseif cmd=='chat_reports' or cmd=='chat_report_resolve' then
   if not admin(uid) then return nil,'chat_forbidden' end
   return db(cmd,uid,msg.id)
@@ -88,8 +139,9 @@ function CMD.request(uid,name,agent,fd,msg)
  local grant,err=authorize(uid,agent,fd,msg.channel,cmd=='chat_send' or cmd=='chat_media_prepare' or cmd=='chat_media_complete')
  if not grant then return nil,err end
  if cmd=='chat_open' or cmd=='chat_history' then
-  local result,e=db('chat_history',uid,msg.channel,msg.before,msg.after)
-  if not result then return nil,e end
+  local before,after=msg.before,msg.after
+  if before~=nil and not integer(before) or after~=nil and (type(after)~='number' or after%1~=0 or after<0) then return nil,'bad_request' end
+  local result=buffer.history(msg.channel,before,after,blocked(uid))
   result.capabilities=grant
   if cmd=='chat_open' then
    subscriptions[msg.channel]=subscriptions[msg.channel] or {};subscriptions[msg.channel][uid]={agent=agent,fd=fd}
@@ -101,19 +153,38 @@ function CMD.request(uid,name,agent,fd,msg)
  elseif cmd=='chat_send' then
   if msg.media_id and not grant.media then return nil,'chat_text_only' end
   if not limit(uid,'messages',5,5) then return nil,'chat_rate_limit' end
-  local result,e=db('chat_send',uid,name,msg.channel,msg.nonce,msg.body or '',msg.media_id)
-  if result and not result.duplicate then broadcast(msg.channel,{push='chat_message',message=result.message}) end
-  return result,e
+  local nonce,body=msg.nonce,msg.body or ''
+  if type(nonce)~='string' or #nonce<8 or #nonce>64 or not nonce:match('^[%w%-]+$') or not text(body,500) then return nil,'chat_bad_message' end
+  local old,conflict=buffer.find(uid,msg.channel,nonce,body,msg.media_id)
+  if conflict then return nil,'chat_nonce_conflict' end
+  if old then return {message=old,duplicate=true} end
+  local attachment
+  if msg.media_id then
+   local e;attachment,e=db('chat_media_attach',uid,msg.channel,msg.media_id)
+   if not attachment then return nil,e or 'media_not_ready' end
+  elseif body:match('^%s*$') then return nil,'chat_bad_message' end
+  local message=buffer.add(uid,name,msg.channel,nonce,body,attachment)
+  broadcast(msg.channel,{push='chat_message',message=message})
+  return {message=message}
  elseif cmd=='chat_delete' or cmd=='chat_report' then
-  local row=db('chat_get',msg.id);if not row or row.channel~=msg.channel then return nil,'chat_not_found' end
-  if cmd=='chat_report' then return db(cmd,uid,msg.id,msg.reason) end
-  local result,e=db(cmd,uid,msg.id,grant.moderator)
-  if result then broadcast(msg.channel,{push='chat_deleted',id=msg.id}) end
-  return result,e
+  local row=buffer.get(msg.id);if not row or row.channel~=msg.channel then return nil,'chat_not_found' end
+  -- A report stores its own copy of the message; nothing else persists it.
+  if cmd=='chat_report' then return db(cmd,uid,row,msg.reason) end
+  if row.uid~=uid and not grant.moderator then return nil,'chat_forbidden' end
+  buffer.delete(row.id)
+  db('chat_delete_log',uid,row.channel,row.id,row.media and row.media.id)
+  broadcast(msg.channel,{push='chat_deleted',id=row.id})
+  return {id=row.id,channel=row.channel}
  elseif cmd=='chat_mute' then
   if not grant.moderator then return nil,'chat_forbidden' end
-  if msg.channel:match('^club:') and not db('chat_member',msg.target,tonumber(msg.channel:match('%d+$'))) then return nil,'club_not_member' end
-  return db(cmd,uid,msg.channel,msg.target,msg.seconds or 3600)
+  if msg.channel:match('^club:') then
+   local m=integer(msg.target) and member(msg.target)
+   if not m or m.club_id~=tonumber(msg.channel:match('%d+$')) then return nil,'club_not_member' end
+  end
+  local seconds=msg.seconds or 3600
+  local result,e=db(cmd,uid,msg.channel,msg.target,seconds)
+  if result then mutes[msg.target]=mutes[msg.target] or {};mutes[msg.target][msg.channel]=os.time()+seconds;epoch=epoch+1 end
+  return result,e
  end
  return nil,'bad_cmd'
 end
@@ -150,7 +221,7 @@ function CMD.media(uid,name,agent,fd,msg)
   local allowed,e2=authorize(uid,agent,fd,msg.channel,false);if not allowed then return nil,e2 end
   local fresh=db('chat_media_get',f.id)
   if not fresh or fresh.status=='deleted' then return nil,'media_expired' end
-  if db('chat_blocked',uid,f.uid) then return nil,'chat_forbidden' end
+  if blocked(uid)[f.uid] then return nil,'chat_forbidden' end
   return result
  end
  return nil,'bad_cmd'

@@ -1,7 +1,9 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:card/chat/chat_audio_waveform.dart';
 import 'package:card/chat/chat_controller.dart';
+import 'package:card/chat/chat_history_store.dart';
 import 'package:card/chat/chat_screen.dart';
 import 'package:card/net/net_client.dart';
 import 'package:card/net/session.dart';
@@ -11,6 +13,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 class Client extends NetClient {
   Client() {
@@ -369,4 +372,86 @@ void main() {
       },
     );
   }
+  test(
+    'Club history is restored from the device and caught up from the server',
+    () async {
+      final key = ChatHistoryStore.key(7, 'club:1');
+      SharedPreferences.setMockInitialValues({
+        key: jsonEncode([
+          {'id': 1, 'uid': 1, 'nonce': 'a', 'body': 'kept'},
+          {'id': 2, 'uid': 2, 'nonce': 'b', 'body': 'deleted while away'},
+        ]),
+      });
+      final client = Client();
+      final chat = ChatController(client, 'club:1', historyKey: key);
+      addTearDown(chat.dispose);
+      addTearDown(client.events.close);
+      client.responses.add({
+        'messages': [
+          {'id': 2, 'uid': 2, 'nonce': 'b', 'body': '', 'deleted': true},
+          {'id': 3, 'uid': 1, 'nonce': 'c', 'body': 'new'},
+        ],
+        'capabilities': {'write': true},
+        'has_more': false,
+      });
+      await chat.open();
+      expect(chat.messages.map((m) => m['id']), [1, 2, 3]);
+      expect(chat.messages[1]['deleted'], isTrue);
+      // Asks from just before the oldest message the server may still hold.
+      expect(client.commands.first['cmd'], 'chat_open');
+      expect(client.commands.first['after'], 0);
+      client.events.add({
+        'push': 'chat_message',
+        'channel': 'club:1',
+        'message': {'id': 4, 'uid': 2, 'nonce': 'd', 'body': 'pushed'},
+      });
+      await pumpEventQueue();
+      final saved = await ChatHistoryStore.load(key);
+      expect(saved.map((m) => m['id']), [1, 2, 3, 4]);
+      expect(saved[1]['deleted'], isTrue);
+    },
+  );
+  test('Only the newest messages are kept on the device', () async {
+    SharedPreferences.setMockInitialValues({});
+    final key = ChatHistoryStore.key(7, 'club:2');
+    await ChatHistoryStore.save(key, [
+      for (var i = 1; i <= ChatHistoryStore.limit + 20; i++)
+        {'id': i, 'uid': 1, 'nonce': 'n$i', 'body': 'm$i'},
+    ]);
+    final saved = await ChatHistoryStore.load(key);
+    expect(saved.length, ChatHistoryStore.limit);
+    expect(saved.first['id'], 21);
+    await ChatHistoryStore.clear();
+    expect(await ChatHistoryStore.load(key), isEmpty);
+  });
+  test('Leaving a club removes its history and lobby chat is not stored', () async {
+    final key = ChatHistoryStore.key(7, 'club:1');
+    SharedPreferences.setMockInitialValues({});
+    final client = Client();
+    final chat = ChatController(client, 'club:1', historyKey: key);
+    final lobby = ChatController(client, 'lobby:en');
+    addTearDown(chat.dispose);
+    addTearDown(lobby.dispose);
+    addTearDown(client.events.close);
+    final row = {'id': 1, 'uid': 1, 'nonce': 'a', 'body': 'hello'};
+    client.responses.add({
+      'messages': [row],
+      'capabilities': {'write': true},
+      'has_more': false,
+    });
+    await chat.open();
+    client.responses.add({
+      'messages': [row],
+      'capabilities': {'write': true},
+      'has_more': false,
+    });
+    await lobby.open();
+    await pumpEventQueue();
+    expect(await ChatHistoryStore.load(key), hasLength(1));
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getKeys(), {key});
+    client.events.add({'push': 'chat_closed', 'channel': 'club:1'});
+    await pumpEventQueue();
+    expect(await ChatHistoryStore.load(key), isEmpty);
+  });
 }

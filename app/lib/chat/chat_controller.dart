@@ -4,6 +4,7 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 
 import '../net/net_client.dart';
+import 'chat_history_store.dart';
 
 String chatNonce() {
   final random = Random.secure();
@@ -14,12 +15,17 @@ String chatNonce() {
 }
 
 class ChatController extends ChangeNotifier {
-  ChatController(this.client, this.channel) {
+  ChatController(this.client, this.channel, {this.historyKey}) {
     _sub = client.pushes.listen(_push);
     client.state.addListener(_connection);
   }
   final NetClient client;
   final String channel;
+
+  /// Where this channel's messages are kept on the device (see
+  /// [ChatHistoryStore.key]); null keeps nothing.
+  final String? historyKey;
+  bool _restored = false, _saving = false, _saveAgain = false;
   late final StreamSubscription<Map<String, dynamic>> _sub;
   final List<Map<String, dynamic>> messages = [];
   final Map<String, Map<String, dynamic>> pending = {};
@@ -51,15 +57,47 @@ class ChatController extends ChangeNotifier {
     messages.sort((a, b) => (a['id'] as int).compareTo(b['id'] as int));
   }
 
+  /// Writes the current messages to the device. Calls made while a write is
+  /// running are folded into one more write after it.
+  void _persist() {
+    final key = historyKey;
+    if (key == null || !_restored || closed) return;
+    if (_saving) {
+      _saveAgain = true;
+      return;
+    }
+    _saving = true;
+    unawaited(() async {
+      do {
+        _saveAgain = false;
+        await ChatHistoryStore.save(key, messages);
+      } while (_saveAgain && !closed);
+      _saving = false;
+    }());
+  }
+
   Future<void> open({bool reconnect = false}) async {
     if (disposed || closed) return;
     loading = true;
     error = null;
     notifyListeners();
     try {
-      int? cursor = reconnect && messages.isNotEmpty
-          ? messages.last['id'] as int
-          : null;
+      int? cursor;
+      final key = historyKey;
+      if (reconnect && messages.isNotEmpty) {
+        cursor = messages.last['id'] as int;
+      } else if (key != null && !_restored) {
+        merge(await ChatHistoryStore.load(key));
+        _restored = true;
+        if (disposed) return;
+        if (messages.isNotEmpty) {
+          // Ask again for the part the server may still hold, so messages
+          // deleted while this device was away are updated too.
+          final from = max(0, messages.length - ChatHistoryStore.serverWindow);
+          cursor = (messages[from]['id'] as int) - 1;
+          notifyListeners();
+        }
+      }
       var first = true;
       do {
         final response = await client.call(
@@ -87,6 +125,7 @@ class ChatController extends ChangeNotifier {
     }
     if (!disposed) {
       loading = false;
+      _persist();
       notifyListeners();
     }
   }
@@ -102,6 +141,7 @@ class ChatController extends ChangeNotifier {
       });
       if (disposed) return;
       merge(response['messages'] as List? ?? []);
+      _persist();
       olderAvailable = response['has_more'] == true;
     } catch (e) {
       if (!disposed) error = e is NetException ? e.code : 'generic';
@@ -137,6 +177,7 @@ class ChatController extends ChangeNotifier {
       });
       if (disposed) return;
       merge([response['message']]);
+      _persist();
       pending.remove(nonce);
     } catch (e) {
       if (disposed) return;
@@ -167,9 +208,13 @@ class ChatController extends ChangeNotifier {
         }
       case 'chat_closed':
         closed = true;
+        // Left or removed from the channel: its history goes with it.
+        final key = historyKey;
+        if (key != null) unawaited(ChatHistoryStore.remove(key));
       default:
         return;
     }
+    _persist();
     notifyListeners();
   }
 

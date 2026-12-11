@@ -89,7 +89,11 @@ python3 media/r2_server.py --configure-lifecycle
 
 ## 服务与运维
 
-继续使用 Lua/Skynet，不需要更换 Go。`service/chat.lua` 处理频道与成员权限；`lualib/chat_store.lua` 由既有数据库队列调用。首次启动自动创建聊天数据表；MySQL 不可用时聊天失败关闭，不回退到易丢消息的内存存储。MySQL 连接和表均使用 `utf8mb4` 支持 Emoji。
+继续使用 Lua/Skynet，不需要更换 Go。`service/chat.lua` 处理频道与成员权限；`lualib/chat_store.lua` 由既有数据库队列调用。首次启动自动创建聊天数据表。MySQL 连接和表均使用 `utf8mb4` 支持 Emoji。
+
+聊天消息不落库：`lualib/chat_buffer.lua` 在 chat 服务内存中为每个频道保留最近 100 条，重启即清空，牌桌频道在房间关闭时清空。消息 ID 以启动时刻（秒 ×1000）为起点递增，重启后仍大于旧 ID，客户端可用 `after` 补齐缓冲内的消息。`chat_messages` 表只归档被举报的消息；改造前存在表里的历史消息不再下发。俱乐部成员、禁言、拉黑、举报和媒体记录仍在 MySQL。
+
+成员、禁言和拉黑关系缓存在 chat 服务内存中，变更时即时更新，用户下线时清除；这些数据只能经 chat 服务修改，直接改库要重启才生效。MySQL 不可用时大厅和牌桌聊天仍可用，俱乐部和媒体失败关闭。
 
 `run.sh` 同时启动仅监听 `127.0.0.1:9761` 的 Python R2 签名／媒体校验辅助进程。内部密钥每次启动生成；无需开放 9761，无需 Nginx 上传路径，无需 Docker。辅助进程日志由 `journalctl -u khuzur -f` 查看，不输出存储密钥或完整授权 URL。
 
