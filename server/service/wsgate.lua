@@ -13,10 +13,12 @@ skynet.start(function()
   end
 
   local balance = 1
-  local id = socket.listen("0.0.0.0", port)
+  -- Behind nginx set ws_host = "127.0.0.1" so only the proxy can connect.
+  local host = skynet.getenv "ws_host" or "0.0.0.0"
+  local id = socket.listen(host, port)
   socket.start(id, function(fd, addr)
     skynet.send(agents[balance], "lua", "accept", fd, addr)
     balance = balance % pool + 1
   end)
-  skynet.error("[wsgate] listening on :" .. port)
+  skynet.error("[wsgate] listening on " .. host .. ":" .. port)
 end)

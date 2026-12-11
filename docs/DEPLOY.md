@@ -168,7 +168,7 @@ sh ./run.sh
 
 ```text
 [db] MySQL connected
-[wsgate] listening on :9601
+[wsgate] listening on 0.0.0.0:9601
 [main] khuzur server started
 ```
 

@@ -90,6 +90,15 @@ function CMD.is_online(uid)
   return online[uid] ~= nil
 end
 
+--- For each uid: 0 offline, 1 online, 2 online and in a room.
+function CMD.presence(uids)
+  local out = {}
+  for i, uid in ipairs(uids) do
+    out[i] = not online[uid] and 0 or uid_room[uid] and 2 or 1
+  end
+  return out
+end
+
 function CMD.chat_current(uid,agent,fd)
   local c=online[uid];return c and c.agent==agent and c.fd==fd or false
 end
@@ -122,7 +131,18 @@ function CMD.room_addr(code)
 end
 
 --- Public rooms for the lobby list (locked ones are code/invite only).
+--- Every lobby polls this, so one round of room queries is shared for a
+--- second. Rooms opening, closing or changing seats drop the shared copy.
+local listCache, listAt
+local listVersion = 0
+local function roomsChanged()
+  listCache = nil
+  listVersion = listVersion + 1
+end
+
 function CMD.room_list()
+  if listCache and skynet.now() - listAt < 100 then return listCache end
+  local version = listVersion
   local out = {}
   for room, meta in pairs(rooms) do
     if not meta.locked then
@@ -131,6 +151,7 @@ function CMD.room_list()
     end
   end
   table.sort(out, function(a, b) return a.code < b.code end)
+  if version == listVersion then listCache, listAt = out, skynet.now() end
   return out
 end
 
@@ -167,6 +188,7 @@ function CMD.create_room(mode, size, players, stake, locked, botNames, gameType,
     game_type = gameType or "muushig",
     game_options = gameOptions,
   })
+  roomsChanged()
   return room, code
 end
 
@@ -181,17 +203,20 @@ function CMD.join_room(code, player)
   local ok, err = skynet.call(room, "lua", "join", player)
   if not ok then return nil, err end
   uid_room[player.uid] = room
+  roomsChanged()
   return room
 end
 
 --- Called by a room when a uid leaves before the game starts.
 function CMD.left_room(uid)
   uid_room[uid] = nil
+  roomsChanged()
   return true
 end
 
 --- Called by a room when the game is over (or the room is abandoned).
 function CMD.room_closed(room, uids)
+  roomsChanged()
   for _, uid in ipairs(uids or {}) do
     if uid_room[uid] == room then uid_room[uid] = nil end
   end

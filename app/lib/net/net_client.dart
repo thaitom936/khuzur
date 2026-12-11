@@ -64,10 +64,17 @@ class NetClient {
         onError: (_) => _onDisconnected(),
       );
       _retries = 0;
-      _pingTimer = Timer.periodic(pingInterval, (_) {
-        call('ping', {
-          't': DateTime.now().millisecondsSinceEpoch,
-        }).catchError((_) => <String, dynamic>{});
+      _pingTimer = Timer.periodic(pingInterval, (_) async {
+        try {
+          await call('ping', {'t': DateTime.now().millisecondsSinceEpoch});
+        } on NetException catch (e) {
+          // No answer in time: the connection is dead even though the socket
+          // has not reported it. Drop it now so the reconnect loop starts.
+          if (e.code == 'timeout' && identical(_channel, channel)) {
+            channel.sink.close();
+            _onDisconnected();
+          }
+        }
       });
       await onConnected?.call();
       // Enable actions only once session authentication has succeeded.

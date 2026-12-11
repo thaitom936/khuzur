@@ -49,6 +49,12 @@ stakes_enabled = "false"
 -- Keep this many all-bot showcase tables running for the lobby.
 bot_rooms = 5
 
+-- Listen address. Use "127.0.0.1" when nginx terminates WSS on this machine.
+ws_host = "0.0.0.0"
+-- Close connections silent for this long (centiseconds); clients ping every 20 s.
+ws_idle_timeout = 9000
+-- Close connections sending more requests than this in one second.
+ws_rate_max = 100
 -- Users live in memory: changes are written to MySQL every db_flush_interval
 -- (centiseconds) and users unused for db_cache_idle seconds are dropped.
 db_flush_interval = 500

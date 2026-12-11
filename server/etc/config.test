@@ -15,6 +15,7 @@ cpath = root.."skynet/cservice/?.so"
 
 ws_port = 9611
 agent_pool = 2
+ws_rate_max = 0 -- test clients send as fast as the loopback allows
 
 mysql_host = "127.0.0.1"
 mysql_port = 3306

@@ -8,7 +8,13 @@ local websocket = require "http.websocket"
 local json = require "json"
 local rtcToken = require "rtc_token"
 
-local conns = {} -- fd -> {uid, name}
+local conns = {} -- fd -> {uid, name, last, windowStart, windowCount}
+
+-- A client pings every 20 seconds; a connection silent for idleTimeout is
+-- dead (half-open socket, frozen app) and is closed so the player is marked
+-- offline. More than rateMax requests a second is not a real client.
+local idleTimeout = 9000 -- centiseconds; 0 disables
+local rateMax = 100 -- requests per second; 0 disables
 
 local handle = {}
 local HANDLERS = {}
@@ -286,10 +292,12 @@ end)
 
 HANDLERS.friends = authed(function(fd, c, msg)
   local list = skynet.call(".db", "lua", "friend_list", c.uid)
-  for _, f in ipairs(list.friends) do
-    f.online = skynet.call(".hub", "lua", "is_online", f.uid)
-    f.in_room = f.online
-        and skynet.call(".hub", "lua", "room_of", f.uid) ~= nil or false
+  local uids = {}
+  for i, f in ipairs(list.friends) do uids[i] = f.uid end
+  local presence = skynet.call(".hub", "lua", "presence", uids)
+  for i, f in ipairs(list.friends) do
+    f.online = presence[i] > 0
+    f.in_room = presence[i] > 1
   end
   return list
 end)
@@ -403,13 +411,25 @@ end
 function handle.connect(fd) end
 
 function handle.handshake(fd, header, url)
-  conns[fd] = {}
+  conns[fd] = { last = skynet.now(), windowStart = skynet.now(), windowCount = 0 }
 end
 
 function handle.message(fd, raw, msg_type)
   local c = conns[fd]
   if not c then return end
-  local msg = json.decode(raw)
+  local now = skynet.now()
+  c.last = now
+  if now - c.windowStart >= 100 then
+    c.windowStart, c.windowCount = now, 0
+  end
+  c.windowCount = c.windowCount + 1
+  if rateMax > 0 and c.windowCount > rateMax then
+    skynet.error("[agent] flood, closing fd=" .. fd)
+    websocket.close(fd)
+    return
+  end
+  local decoded, msg = pcall(json.decode, raw)
+  if not decoded then msg = nil end
   if type(msg) ~= "table" or type(msg.cmd) ~= "string" then
     send(fd, { err = "bad_request" })
     return
@@ -457,6 +477,9 @@ function CMD.accept(fd, addr)
   local ok, err = websocket.accept(fd, handle, "ws", addr)
   if not ok then
     skynet.error("[agent] accept failed: " .. tostring(err))
+    -- The library closed the socket without telling the handlers (oversized
+    -- frame, handler error); without this the player would stay "online".
+    handle.close(fd)
   end
 end
 
@@ -476,6 +499,21 @@ end
 
 skynet.start(function()
   stakesEnabled = skynet.getenv "stakes_enabled" == "true"
+  idleTimeout = tonumber(skynet.getenv "ws_idle_timeout") or idleTimeout
+  rateMax = tonumber(skynet.getenv "ws_rate_max") or rateMax
+  if idleTimeout > 0 then
+    skynet.fork(function()
+      while true do
+        skynet.sleep(1000)
+        local now, idle = skynet.now(), {}
+        for fd, c in pairs(conns) do
+          if now - c.last > idleTimeout then idle[#idle + 1] = fd end
+        end
+        -- Closing wakes the connection's reader, which runs handle.close.
+        for _, fd in ipairs(idle) do pcall(websocket.close, fd) end
+      end
+    end)
+  end
   skynet.dispatch("lua", function(_, _, cmd, ...)
     CMD[cmd](...)
   end)
