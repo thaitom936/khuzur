@@ -1,21 +1,9 @@
--- Durable club membership, moderation and media records. Called under the existing DB queue.
--- Messages themselves live in the chat service's memory (chat_buffer); chat_messages only
--- archives the ones that were reported.
+-- Durable club membership, mutes, blocks, reports and media records. Called under the existing
+-- DB queue; tables are defined in schema.lua. Messages themselves live in the chat service's
+-- memory (chat_buffer). Membership changes and moderation go to the server log.
 local json=require 'json'
 local M={}
-M.schema={
- [[CREATE TABLE IF NOT EXISTS chat_clubs (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,name VARCHAR(40) NOT NULL,owner_id INT UNSIGNED NOT NULL,description VARCHAR(300) NOT NULL DEFAULT '',status VARCHAR(12) NOT NULL DEFAULT 'active',created_at BIGINT NOT NULL) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_members (uid INT UNSIGNED PRIMARY KEY,club_id BIGINT UNSIGNED NOT NULL,role VARCHAR(12) NOT NULL DEFAULT 'member',joined_at BIGINT NOT NULL,INDEX(club_id)) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_member_events (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,uid INT UNSIGNED NOT NULL,club_id BIGINT UNSIGNED NOT NULL,action VARCHAR(16) NOT NULL,created_at BIGINT NOT NULL,INDEX(uid,created_at)) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_club_invites (token CHAR(32) CHARACTER SET ascii PRIMARY KEY,club_id BIGINT UNSIGNED NOT NULL,inviter_uid INT UNSIGNED NOT NULL,expires_at BIGINT NOT NULL,INDEX(club_id),INDEX(expires_at))]],
- [[CREATE TABLE IF NOT EXISTS chat_messages (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,channel VARCHAR(100) CHARACTER SET ascii NOT NULL,uid INT UNSIGNED NOT NULL,name VARCHAR(32) NOT NULL,nonce VARCHAR(64) CHARACTER SET ascii NOT NULL,body VARCHAR(2000) NOT NULL,media_id CHAR(32) CHARACTER SET ascii,created_at BIGINT NOT NULL,deleted_at BIGINT,UNIQUE(channel,uid,nonce),INDEX(channel,id)) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_media (id CHAR(32) CHARACTER SET ascii PRIMARY KEY,uid INT UNSIGNED NOT NULL,channel VARCHAR(100) CHARACTER SET ascii NOT NULL,object_key VARCHAR(100) CHARACTER SET ascii NOT NULL,kind VARCHAR(8) NOT NULL,mime VARCHAR(40) NOT NULL,size INT NOT NULL,created_at BIGINT NOT NULL,expires_at BIGINT NOT NULL,status VARCHAR(12) NOT NULL DEFAULT 'pending',metadata TEXT,INDEX(uid,created_at)) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_blocks (uid INT UNSIGNED NOT NULL,target_uid INT UNSIGNED NOT NULL,PRIMARY KEY(uid,target_uid))]],
- [[CREATE TABLE IF NOT EXISTS chat_mutes (channel VARCHAR(100) CHARACTER SET ascii NOT NULL,uid INT UNSIGNED NOT NULL,until_at BIGINT NOT NULL,PRIMARY KEY(channel,uid))]],
- [[CREATE TABLE IF NOT EXISTS chat_reports (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,message_id BIGINT UNSIGNED NOT NULL,uid INT UNSIGNED NOT NULL,reason VARCHAR(300) NOT NULL,created_at BIGINT NOT NULL,status VARCHAR(12) NOT NULL DEFAULT 'pending',UNIQUE(message_id,uid)) CHARSET=utf8mb4]],
- [[CREATE TABLE IF NOT EXISTS chat_moderation (id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,channel VARCHAR(100) CHARACTER SET ascii NOT NULL,actor_uid INT UNSIGNED NOT NULL,target_id BIGINT UNSIGNED NOT NULL,action VARCHAR(16) NOT NULL,created_at BIGINT NOT NULL) CHARSET=utf8mb4]],
-}
-function M.new(getmysql,quote)
+function M.new(getmysql,quote,log)
  local S={}
  local function q(sql)
   local db=getmysql();if not db then error('chat_unavailable') end
@@ -46,11 +34,10 @@ function M.new(getmysql,quote)
   local ok,id=pcall(function()
    local r=q(('INSERT INTO chat_clubs(name,owner_id,description,created_at) VALUES(%s,%d,%s,%d)'):format(quote(name),uid,quote(description or ''),os.time()))
    q(('INSERT INTO chat_members(uid,club_id,role,joined_at) VALUES(%d,%d,\'owner\',%d)'):format(uid,r.insert_id,os.time()))
-   q(('INSERT INTO chat_member_events(uid,club_id,action,created_at) VALUES(%d,%d,\'create\',%d)'):format(uid,r.insert_id,os.time()))
    return r.insert_id
   end)
   if not ok then q('ROLLBACK');return nil,'chat_database_failed' end
-  q('COMMIT');return S.club_info(uid,id)
+  q('COMMIT');log(('club %d created by %d'):format(id,uid));return S.club_info(uid,id)
  end
  function S.club_invite_create(uid,id,token)
   local m=member(uid)
@@ -72,10 +59,8 @@ function M.new(getmysql,quote)
   if m then if m.club_id==id then return S.club_info(uid,id) end;return nil,'club_already_joined' end
   local count=q(('SELECT COUNT(*) AS n FROM chat_members WHERE club_id=%d'):format(id))[1].n
   if count>=200 then return nil,'club_full' end
-  q('START TRANSACTION')
   q(('INSERT INTO chat_members(uid,club_id,joined_at) VALUES(%d,%d,%d)'):format(uid,id,os.time()))
-  q(('INSERT INTO chat_member_events(uid,club_id,action,created_at) VALUES(%d,%d,\'join\',%d)'):format(uid,id,os.time()))
-  q('COMMIT');return S.club_info(uid,id)
+  log(('club %d joined by %d'):format(id,uid));return S.club_info(uid,id)
  end
  function S.club_leave(uid)
   local m=member(uid);if not m then return nil,'club_not_member' end
@@ -83,8 +68,7 @@ function M.new(getmysql,quote)
   if m.role=='owner' and count>1 then return nil,'club_transfer_first' end
   q('START TRANSACTION');q(('DELETE FROM chat_members WHERE uid=%d'):format(uid))
   if m.role=='owner' then q(('UPDATE chat_clubs SET status=\'closed\' WHERE id=%d'):format(m.club_id)) end
-  q(('INSERT INTO chat_member_events(uid,club_id,action,created_at) VALUES(%d,%d,\'leave\',%d)'):format(uid,m.club_id,os.time()))
-  q('COMMIT');return {club_id=m.club_id}
+  q('COMMIT');log(('club %d left by %d'):format(m.club_id,uid));return {club_id=m.club_id}
  end
  function S.club_manage(uid,id,action,target,value)
   local m=member(uid);if not m or m.club_id~=id or m.role~='owner' then return nil,'chat_forbidden' end
@@ -101,8 +85,7 @@ function M.new(getmysql,quote)
     q(('UPDATE chat_members SET role=\'owner\' WHERE uid=%d'):format(target))
     q(('UPDATE chat_clubs SET owner_id=%d WHERE id=%d'):format(target,id))
    end
-   q(('INSERT INTO chat_member_events(uid,club_id,action,created_at) VALUES(%d,%d,%s,%d)'):format(target,id,quote(action),os.time()))
-   q('COMMIT')
+   q('COMMIT');log(('club %d %s of %d by %d'):format(id,action,target,uid))
   else return nil,'bad_request' end
   return S.club_info(uid,id)
  end
@@ -125,7 +108,7 @@ function M.new(getmysql,quote)
  function S.chat_mute(actor,channel,target,seconds)
   if not integer(target) or target==actor or type(seconds)~='number' or seconds%1~=0 or seconds<0 or seconds>86400 then return nil,'bad_request' end
   q(('REPLACE INTO chat_mutes VALUES(%s,%d,%d)'):format(quote(channel),target,os.time()+seconds))
-  q(('INSERT INTO chat_moderation(channel,actor_uid,target_id,action,created_at) VALUES(%s,%d,%d,\'mute\',%d)'):format(quote(channel),actor,target,os.time()))
+  log(('mute of %d in %s for %ds by %d'):format(target,channel,seconds,actor))
   return {ok=true}
  end
  local function media(id)
@@ -144,19 +127,19 @@ function M.new(getmysql,quote)
  end
  function S.chat_delete_log(actor,channel,id,mediaId)
   if mediaId and media(mediaId) then q('UPDATE chat_media SET status=\'deleted\' WHERE id='..quote(mediaId)) end
-  q(('INSERT INTO chat_moderation(channel,actor_uid,target_id,action,created_at) VALUES(%s,%d,%d,\'delete\',%d)'):format(quote(channel),actor,id,os.time()))
+  log(('message %d in %s deleted by %d'):format(id,channel,actor))
   return true
  end
- --- m is the reported message as the chat service holds it; it is archived with the report.
+ --- m is the reported message as the chat service holds it; the report keeps a copy of it.
  function S.chat_report(uid,m,reason)
   if type(m)~='table' or not integer(m.id) or not text(reason or '',300) then return nil,'bad_request' end
   local mediaId=m.media and m.media.id
-  q(('INSERT IGNORE INTO chat_messages(id,channel,uid,name,nonce,body,media_id,created_at) VALUES(%d,%s,%d,%s,%s,%s,%s,%d)'):format(m.id,quote(m.channel),m.uid,quote(m.name),quote(m.nonce),quote(m.body),mediaId and quote(mediaId) or 'NULL',m.created_at))
-  q(('INSERT IGNORE INTO chat_reports(message_id,uid,reason,created_at) VALUES(%d,%d,%s,%d)'):format(m.id,uid,quote(reason or ''),os.time()))
+  q(('INSERT IGNORE INTO chat_reports(message_id,uid,reason,created_at,channel,sender_uid,sender_name,body,media_id) VALUES(%d,%d,%s,%d,%s,%d,%s,%s,%s)'):format(
+   m.id,uid,quote(reason or ''),os.time(),quote(m.channel),m.uid,quote(m.name),quote(m.body),mediaId and quote(mediaId) or 'NULL'))
   return {ok=true}
  end
  function S.chat_reports(uid)
-  return {reports=q('SELECT r.*,m.channel,m.body,m.uid AS sender_uid FROM chat_reports r JOIN chat_messages m ON m.id=r.message_id WHERE r.status=\'pending\' ORDER BY r.id LIMIT 100')}
+  return {reports=q('SELECT * FROM chat_reports WHERE status=\'pending\' ORDER BY id LIMIT 100')}
  end
  function S.chat_report_resolve(uid,id)
   if not integer(id) then return nil,'bad_request' end

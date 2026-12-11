@@ -27,52 +27,8 @@ local function sql(statement)
   return r
 end
 
-local SCHEMA = {
-  [[CREATE TABLE IF NOT EXISTS rtc_charge (
-      charge_key VARCHAR(96) CHARACTER SET ascii PRIMARY KEY,
-      uid INT UNSIGNED NOT NULL,
-      coins INT NOT NULL,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      INDEX (uid, created_at)
-    ) ENGINE=InnoDB]],
-  [[CREATE TABLE IF NOT EXISTS user (
-      uid INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      name VARCHAR(32) NOT NULL,
-      lang VARCHAR(8) NOT NULL DEFAULT 'en',
-      coins INT NOT NULL DEFAULT 1000,
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    ) CHARSET=utf8mb4]],
-  [[CREATE TABLE IF NOT EXISTS friend (
-      uid INT UNSIGNED NOT NULL,
-      fuid INT UNSIGNED NOT NULL,
-      status VARCHAR(8) NOT NULL, -- pending (uid asked fuid) | accepted
-      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (uid, fuid)
-    ) CHARSET=utf8mb4]],
-  [[CREATE TABLE IF NOT EXISTS user_auth (
-      provider VARCHAR(16) NOT NULL,
-      open_id VARCHAR(128) NOT NULL,
-      uid INT UNSIGNED NOT NULL,
-      PRIMARY KEY (provider, open_id)
-    ) CHARSET=utf8mb4]],
-  [[CREATE TABLE IF NOT EXISTS user_stat (
-      uid INT UNSIGNED PRIMARY KEY,
-      games INT NOT NULL DEFAULT 0,
-      wins INT NOT NULL DEFAULT 0,
-      rating INT NOT NULL DEFAULT 0
-    ) CHARSET=utf8mb4]],
-  [[CREATE TABLE IF NOT EXISTS match_record (
-      id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-      mode VARCHAR(16) NOT NULL,
-      players JSON NOT NULL,
-      ended_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    ) CHARSET=utf8mb4]],
-}
-
--- Rating tiers: higher levels climb slower and risk more per loss.
 local chatStore=require 'chat_store'
-for _,sql in ipairs(chatStore.schema) do SCHEMA[#SCHEMA+1]=sql end
-local chat=chatStore.new(function() return mysql end,quote)
+local chat=chatStore.new(function() return mysql end,quote,function(line) skynet.error('[chat] '..line) end)
 for command,handler in pairs(chat) do
   CMD[command]=function(...)
     local ok,data,err=pcall(handler,...)
@@ -84,6 +40,7 @@ for command,handler in pairs(chat) do
   end
 end
 
+-- Rating tiers: higher levels climb slower and risk more per loss.
 local LEVELS = {
   { min = 0,    win = 20, lose = 0 },
   { min = 100,  win = 16, lose = 2 },
@@ -123,8 +80,7 @@ local next_uid = 1   -- memory mode only
 local flushInterval = 500 -- centiseconds
 local idleSeconds = 300
 
-local USER_SELECT = "SELECT u.uid, u.name, u.lang, u.coins, s.games, s.wins, s.rating" ..
-  " FROM user u JOIN user_stat s ON s.uid = u.uid"
+local USER_SELECT = "SELECT u.uid, u.name, u.lang, u.coins, u.games, u.wins, u.rating FROM user u"
 
 local function cache(u)
   u.level = levelOf(u.rating or 0)
@@ -158,20 +114,16 @@ local function flush()
   for uid in pairs(dirty) do batch[#batch + 1] = uid end
   for i = 1, #batch, 200 do
     local last = math.min(i + 199, #batch)
-    local account, stat = {}, {}
+    local rows = {}
     for j = i, last do
       local u = users[batch[j]]
-      account[#account + 1] = ("(%d,%s,%s,%d)"):format(u.uid, quote(u.name), quote(u.lang), u.coins)
-      stat[#stat + 1] = ("(%d,%d,%d,%d)"):format(u.uid, u.games, u.wins, u.rating)
+      rows[#rows + 1] = ("(%d,%s,%s,%d,%d,%d,%d)"):format(u.uid, quote(u.name),
+        quote(u.lang), u.coins, u.games, u.wins, u.rating)
     end
-    local r = mysql:query("INSERT INTO user (uid, name, lang, coins) VALUES " ..
-      table.concat(account, ",") .. " ON DUPLICATE KEY UPDATE" ..
-      " name = VALUES(name), lang = VALUES(lang), coins = VALUES(coins)")
-    if r.err then error(r.err) end
-    r = mysql:query("INSERT INTO user_stat (uid, games, wins, rating) VALUES " ..
-      table.concat(stat, ",") .. " ON DUPLICATE KEY UPDATE" ..
+    sql("INSERT INTO user (uid, name, lang, coins, games, wins, rating) VALUES " ..
+      table.concat(rows, ",") .. " ON DUPLICATE KEY UPDATE" ..
+      " name = VALUES(name), lang = VALUES(lang), coins = VALUES(coins)," ..
       " games = VALUES(games), wins = VALUES(wins), rating = VALUES(rating)")
-    if r.err then error(r.err) end
     for j = i, last do dirty[batch[j]] = nil end
   end
 end
@@ -191,11 +143,8 @@ end
 -- Returns the stored row for a guest device, creating the account on
 -- first login.
 local function loginGuestSql(device, name, lang)
-  local rows = mysql:query(
-    "SELECT u.uid, u.name, u.lang, u.coins, s.games, s.wins, s.rating FROM user_auth a" ..
-    " JOIN user u ON u.uid = a.uid JOIN user_stat s ON s.uid = u.uid" ..
+  local rows = sql(USER_SELECT .. " JOIN user_auth a ON a.uid = u.uid" ..
     " WHERE a.provider = 'guest' AND a.open_id = " .. quote(device))
-  if rows.err then error(rows.err) end
   if rows[1] then return rows[1] end
 
   local r = sql(("INSERT INTO user (name, lang) VALUES (%s, %s)")
@@ -207,7 +156,6 @@ local function loginGuestSql(device, name, lang)
   end
   sql(("INSERT INTO user_auth (provider, open_id, uid) VALUES ('guest', %s, %d)")
     :format(quote(device), uid))
-  sql(("INSERT INTO user_stat (uid) VALUES (%d)"):format(uid))
   return { uid = uid, name = name, lang = lang or "en", coins = 1000, games = 0, wins = 0, rating = 0 }
 end
 
@@ -296,12 +244,6 @@ function CMD.game_result(mode, results)
       touch(u)
       red:zadd("rank:rating", u.rating, r.uid)
     end
-  end
-  if mysql then
-    local json = require "json"
-    local ok, err = pcall(sql, ("INSERT INTO match_record (mode, players) VALUES (%s, %s)")
-      :format(quote(mode), quote(json.encode(results))))
-    if not ok then skynet.error("[db] match record not saved: " .. tostring(err)) end
   end
   return true
 end
@@ -639,6 +581,7 @@ skynet.start(function()
     db = tonumber(skynet.getenv "redis_db") or 0,
   }
 
+  local connected = false
   local ok, err = pcall(function()
     local driver = require "skynet.db.mysql"
     mysql = driver.connect {
@@ -650,28 +593,17 @@ skynet.start(function()
       max_packet_size = 1024 * 1024,
       charset = 'utf8mb4',
     }
-    for _, sql in ipairs(SCHEMA) do
-      local r = mysql:query(sql)
-      if r.err then error(r.err) end
-    end
-    -- CREATE TABLE IF NOT EXISTS does not upgrade existing user tables.
-    local columns = mysql:query("SHOW COLUMNS FROM user LIKE 'coins'")
-    if columns.err then error(columns.err) end
-    if not columns[1] then
-      local r = mysql:query(
-        "ALTER TABLE user ADD COLUMN coins INT NOT NULL DEFAULT 1000")
-      if r.err then error(r.err) end
-      skynet.error("[db] migrated user.coins")
-    end
-    columns = mysql:query("SHOW COLUMNS FROM user_stat LIKE 'rating'")
-    if columns.err then error(columns.err) end
-    if not columns[1] then
-      local r = mysql:query(
-        "ALTER TABLE user_stat ADD COLUMN rating INT NOT NULL DEFAULT 0")
-      if r.err then error(r.err) end
-      skynet.error("[db] migrated user_stat.rating")
-    end
+    connected = true
+    require "schema".migrate(mysql, function(line) skynet.error("[db] " .. line) end)
   end)
+  if not ok and connected then
+    -- Half-upgraded tables must not be served, and falling back to memory
+    -- would hand every player a new account. Stop; a restart continues the
+    -- upgrade where it failed.
+    skynet.error("[db] database upgrade failed, stopping: " .. tostring(err))
+    skynet.sleep(50) -- let the logger write the line
+    skynet.abort()
+  end
   if not ok then
     mysql = nil
     skynet.error("[db] MySQL unavailable, using in-memory store: " .. tostring(err))
