@@ -1,6 +1,7 @@
 --- Persistence: users and stats in MySQL, sessions and leaderboard in Redis.
---- If MySQL is unreachable at startup the service falls back to an
---- in-memory user store (dev mode; a warning is logged).
+--- Users are served from an in-memory cache and written back to MySQL in
+--- batches (see "user cache" below). If MySQL is unreachable at startup the
+--- cache is the only store (dev mode; a warning is logged).
 local skynet = require "skynet"
 require "skynet.manager" -- for skynet.register
 local crypt = require "skynet.crypt"
@@ -8,14 +9,22 @@ local crypt = require "skynet.crypt"
 local mysql -- nil in memory mode
 local red
 
--- memory-mode fallback stores
-local mem = { users = {}, by_device = {}, friends = {}, next_uid = 1 }
+-- memory-mode fallback store for friends
+local mem = { friends = {} }
 
 local CMD = {}
 local serialize = require "skynet.queue"()
 
 local function quote(s)
   return "'" .. tostring(s):gsub("[\\']", "\\%0") .. "'"
+end
+
+--- Runs a statement and raises on a MySQL error instead of returning it,
+--- so a failed write is never mistaken for success.
+local function sql(statement)
+  local r = mysql:query(statement)
+  if r.err then error(r.err) end
+  return r
 end
 
 local SCHEMA = {
@@ -99,8 +108,88 @@ local function defaultName(uid)
   return "Player" .. uid
 end
 
--- Returns {uid, name, lang, games, wins} for a guest device, creating the
--- account on first login.
+---------------------------------------------------------------- user cache
+-- A user is loaded from MySQL on first use and then read and changed in
+-- memory only. Changed users are written back every flushInterval; users
+-- nobody touched for idleSeconds are dropped. A crash loses at most one
+-- interval of changes. Rows of cached users must not be edited in MySQL
+-- directly: the next write-back overwrites them.
+local users = {}     -- uid -> {uid, name, lang, coins, games, wins, rating, level}
+local seen = {}      -- uid -> os.time() of the last use
+local dirty = {}     -- uid -> true while memory is ahead of MySQL
+local by_device = {} -- guest device -> uid
+local devices = {}   -- uid -> list of devices, to clean by_device on drop
+local next_uid = 1   -- memory mode only
+local flushInterval = 500 -- centiseconds
+local idleSeconds = 300
+
+local USER_SELECT = "SELECT u.uid, u.name, u.lang, u.coins, s.games, s.wins, s.rating" ..
+  " FROM user u JOIN user_stat s ON s.uid = u.uid"
+
+local function cache(u)
+  u.level = levelOf(u.rating or 0)
+  users[u.uid] = u
+  seen[u.uid] = os.time()
+  return u
+end
+
+local function getUser(uid)
+  if type(uid) ~= "number" or uid % 1 ~= 0 then return nil end
+  local u = users[uid]
+  if u then
+    seen[uid] = os.time()
+    return u
+  end
+  if not mysql then return nil end
+  local rows = mysql:query((USER_SELECT .. " WHERE u.uid = %d"):format(uid))
+  if rows.err then error(rows.err) end
+  return rows[1] and cache(rows[1])
+end
+
+local function touch(u)
+  dirty[u.uid] = true
+end
+
+--- Writes changed users back, 200 per statement. Entries stay dirty when a
+--- statement fails, so the next round retries them.
+local function flush()
+  if not mysql then return end
+  local batch = {}
+  for uid in pairs(dirty) do batch[#batch + 1] = uid end
+  for i = 1, #batch, 200 do
+    local last = math.min(i + 199, #batch)
+    local account, stat = {}, {}
+    for j = i, last do
+      local u = users[batch[j]]
+      account[#account + 1] = ("(%d,%s,%s,%d)"):format(u.uid, quote(u.name), quote(u.lang), u.coins)
+      stat[#stat + 1] = ("(%d,%d,%d,%d)"):format(u.uid, u.games, u.wins, u.rating)
+    end
+    local r = mysql:query("INSERT INTO user (uid, name, lang, coins) VALUES " ..
+      table.concat(account, ",") .. " ON DUPLICATE KEY UPDATE" ..
+      " name = VALUES(name), lang = VALUES(lang), coins = VALUES(coins)")
+    if r.err then error(r.err) end
+    r = mysql:query("INSERT INTO user_stat (uid, games, wins, rating) VALUES " ..
+      table.concat(stat, ",") .. " ON DUPLICATE KEY UPDATE" ..
+      " games = VALUES(games), wins = VALUES(wins), rating = VALUES(rating)")
+    if r.err then error(r.err) end
+    for j = i, last do dirty[batch[j]] = nil end
+  end
+end
+
+local function dropIdle()
+  if not mysql then return end -- memory mode: the cache is the only copy
+  local limit = os.time() - idleSeconds
+  for uid, at in pairs(seen) do
+    if at < limit and not dirty[uid] then
+      users[uid], seen[uid] = nil, nil
+      for _, device in ipairs(devices[uid] or {}) do by_device[device] = nil end
+      devices[uid] = nil
+    end
+  end
+end
+
+-- Returns the stored row for a guest device, creating the account on
+-- first login.
 local function loginGuestSql(device, name, lang)
   local rows = mysql:query(
     "SELECT u.uid, u.name, u.lang, u.coins, s.games, s.wins, s.rating FROM user_auth a" ..
@@ -109,26 +198,23 @@ local function loginGuestSql(device, name, lang)
   if rows.err then error(rows.err) end
   if rows[1] then return rows[1] end
 
-  local r = mysql:query(("INSERT INTO user (name, lang) VALUES (%s, %s)")
+  local r = sql(("INSERT INTO user (name, lang) VALUES (%s, %s)")
     :format(quote(name or ""), quote(lang or "en")))
-  if r.err then error(r.err) end
   local uid = r.insert_id
   if not name or name == "" then
     name = defaultName(uid)
-    mysql:query(("UPDATE user SET name = %s WHERE uid = %d"):format(quote(name), uid))
+    sql(("UPDATE user SET name = %s WHERE uid = %d"):format(quote(name), uid))
   end
-  mysql:query(("INSERT INTO user_auth (provider, open_id, uid) VALUES ('guest', %s, %d)")
+  sql(("INSERT INTO user_auth (provider, open_id, uid) VALUES ('guest', %s, %d)")
     :format(quote(device), uid))
-  mysql:query(("INSERT INTO user_stat (uid) VALUES (%d)"):format(uid))
+  sql(("INSERT INTO user_stat (uid) VALUES (%d)"):format(uid))
   return { uid = uid, name = name, lang = lang or "en", coins = 1000, games = 0, wins = 0, rating = 0 }
 end
 
-local function loginGuestMem(device, name, lang)
-  local uid = mem.by_device[device]
-  if uid then return mem.users[uid] end
-  uid = mem.next_uid
-  mem.next_uid = uid + 1
-  local u = {
+local function loginGuestMem(name, lang)
+  local uid = next_uid
+  next_uid = uid + 1
+  return {
     uid = uid,
     name = (name and name ~= "") and name or defaultName(uid),
     lang = lang or "en",
@@ -137,15 +223,19 @@ local function loginGuestMem(device, name, lang)
     wins = 0,
     rating = 0,
   }
-  mem.users[uid] = u
-  mem.by_device[device] = uid
-  return u
 end
 
 function CMD.login_guest(device, name, lang)
-  local user = mysql and loginGuestSql(device, name, lang)
-      or loginGuestMem(device, name, lang)
-  user.level = levelOf(user.rating or 0)
+  local uid = by_device[device]
+  local user = uid and getUser(uid)
+  if not user then
+    local row = mysql and loginGuestSql(device, name, lang) or loginGuestMem(name, lang)
+    -- The account may already be cached through another path; memory wins.
+    user = users[row.uid] or cache(row)
+    by_device[device] = user.uid
+    devices[user.uid] = devices[user.uid] or {}
+    table.insert(devices[user.uid], device)
+  end
   local token = newToken()
   red:setex("sess:" .. token, 30 * 86400, user.uid)
   red:set("sessname:" .. user.uid, user.name)
@@ -158,35 +248,31 @@ function CMD.auth_token(token)
 end
 
 function CMD.get_user(uid)
-  if not mysql then
-    local u = mem.users[uid]
-    if u then u.level = levelOf(u.rating or 0) end
-    return u
-  end
-  local rows = mysql:query(
-    ("SELECT u.uid, u.name, u.lang, u.coins, s.games, s.wins, s.rating FROM user u" ..
-     " JOIN user_stat s ON s.uid = u.uid WHERE u.uid = %d"):format(uid))
-  local u = rows[1]
-  if u then u.level = levelOf(u.rating or 0) end
-  return u
+  return getUser(uid)
 end
 
 function CMD.set_name(uid, name)
   red:set("sessname:" .. uid, name)
-  if not mysql then
-    if mem.users[uid] then mem.users[uid].name = name end
-    return true
+  local u = getUser(uid)
+  if u then
+    u.name = name
+    touch(u)
   end
-  mysql:query(("UPDATE user SET name = %s WHERE uid = %d"):format(quote(name), uid))
   return true
 end
 
 function CMD.set_lang(uid, lang)
-  if not mysql then
-    if mem.users[uid] then mem.users[uid].lang = lang end
-    return true
+  local u = getUser(uid)
+  if u then
+    u.lang = lang
+    touch(u)
   end
-  mysql:query(("UPDATE user SET lang = %s WHERE uid = %d"):format(quote(lang), uid))
+  return true
+end
+
+--- Writes every pending change now (before a planned restart, and in tests).
+function CMD.flush()
+  flush()
   return true
 end
 
@@ -198,33 +284,33 @@ local dailyProgress -- defined in the daily section below
 function CMD.game_result(mode, results)
   for _, r in ipairs(results) do
     dailyProgress(r.uid, r.win, r.tricks)
-    local user = CMD.get_user(r.uid)
-    local rating = user and user.rating or 0
-    local tier = LEVELS[levelOf(rating)]
-    local delta = r.win and tier.win or -tier.lose
-    rating = math.max(0, rating + delta)
-    if mysql then
-      mysql:query(("UPDATE user_stat SET games = games + 1, wins = wins + %d," ..
-        " rating = %d WHERE uid = %d")
-        :format(r.win and 1 or 0, rating, r.uid))
-    elseif mem.users[r.uid] then
-      local u = mem.users[r.uid]
+    local ok, u = pcall(getUser, r.uid)
+    if not ok then
+      skynet.error("[db] game result lost for uid " .. tostring(r.uid) .. ": " .. tostring(u))
+    elseif u then
+      local tier = LEVELS[levelOf(u.rating)]
       u.games = u.games + 1
       u.wins = u.wins + (r.win and 1 or 0)
-      u.rating = rating
+      u.rating = math.max(0, u.rating + (r.win and tier.win or -tier.lose))
+      u.level = levelOf(u.rating)
+      touch(u)
+      red:zadd("rank:rating", u.rating, r.uid)
     end
-    red:zadd("rank:rating", rating, r.uid)
   end
   if mysql then
     local json = require "json"
-    mysql:query(("INSERT INTO match_record (mode, players) VALUES (%s, %s)")
+    local ok, err = pcall(sql, ("INSERT INTO match_record (mode, players) VALUES (%s, %s)")
       :format(quote(mode), quote(json.encode(results))))
+    if not ok then skynet.error("[db] match record not saved: " .. tostring(err)) end
   end
   return true
 end
 
 function CMD.rank_top(uid, count)
   local raw = red:zrevrange("rank:rating", 0, (count or 50) - 1, "WITHSCORES")
+  local keys = {}
+  for i = 1, #raw, 2 do keys[#keys + 1] = "sessname:" .. raw[i] end
+  local names = #keys > 0 and red:mget(table.unpack(keys)) or {}
   local top = {}
   for i = 1, #raw, 2 do
     local id = tonumber(raw[i])
@@ -233,7 +319,7 @@ function CMD.rank_top(uid, count)
       uid = id,
       rating = rating,
       level = levelOf(rating),
-      name = red:get("sessname:" .. id) or ("Player" .. id),
+      name = names[(i + 1) // 2] or ("Player" .. id),
     }
   end
   local me
@@ -250,61 +336,59 @@ end
 ---------------------------------------------------------------- coins
 
 function CMD.coins_get(uid)
-  if not mysql then return mem.users[uid] and mem.users[uid].coins or 0 end
-  local rows = mysql:query(("SELECT coins FROM user WHERE uid = %d"):format(uid))
-  if rows.err then error(rows.err) end
-  return rows[1] and rows[1].coins or 0
+  local u = getUser(uid)
+  return u and u.coins or 0
 end
 
 --- Adds delta (may be negative). Fails with "insufficient" instead of
 --- going below zero. Returns the new balance.
 function CMD.coins_add(uid, delta)
-  if not mysql then
-    local u = mem.users[uid]
-    if not u then return nil, "no_user" end
-    if u.coins + delta < 0 then return nil, "insufficient" end
-    u.coins = u.coins + delta
-    return u.coins
-  end
-  local r = mysql:query(("UPDATE user SET coins = coins + %d" ..
-    " WHERE uid = %d AND coins + %d >= 0"):format(delta, uid, delta))
-  if (r.affected_rows or 0) == 0 then return nil, "insufficient" end
-  return CMD.coins_get(uid)
+  local u = getUser(uid)
+  if not u then return nil, "no_user" end
+  delta = math.floor(delta)
+  if u.coins + delta < 0 then return nil, "insufficient" end
+  u.coins = u.coins + delta
+  touch(u)
+  return u.coins
 end
 
 -- Fail closed without durable MySQL; each six-second debit has a unique key.
+-- The key row and the new balance are written before answering, so video
+-- charges do not wait for the batched write-back.
 function CMD.rtc_charge(uid, key)
   if not mysql then return nil, "rtc_billing_failed" end
   if type(uid) ~= "number" or uid < 1 or uid % 1 ~= 0
       or type(key) ~= "string" or #key > 96
       or not key:match("^kh_%x+:%d+$") then return nil, "bad_request" end
   local function query(sql)
-    local r=mysql:query(sql)
+    local r = mysql:query(sql)
     if r.err then error(r.err) end
     return r
   end
-  local ok,balance,err=pcall(function()
-    query("START TRANSACTION")
-    local inserted=query(("INSERT IGNORE INTO rtc_charge (charge_key,uid,coins) VALUES (%s,%d,1)")
-      :format(quote(key),uid))
-    if inserted.affected_rows==0 then
-      local old=query("SELECT uid FROM rtc_charge WHERE charge_key="..quote(key))
-      if not old[1] or old[1].uid~=uid then error("charge identity mismatch") end
-      query("COMMIT")
-      return CMD.coins_get(uid)
+  local ok, balance, err = pcall(function()
+    local u = getUser(uid)
+    if not u then return nil, "insufficient" end
+    if u.coins >= 1 then
+      local inserted = query(("INSERT IGNORE INTO rtc_charge (charge_key,uid,coins) VALUES (%s,%d,1)")
+        :format(quote(key), uid))
+      if inserted.affected_rows == 1 then
+        u.coins = u.coins - 1
+        touch(u) -- stays pending if the write below fails
+        query(("UPDATE user SET coins = %d WHERE uid = %d"):format(u.coins, uid))
+        return u.coins
+      end
     end
-    local changed=query(("UPDATE user SET coins=coins-1 WHERE uid=%d AND coins>=1"):format(uid))
-    if changed.affected_rows~=1 then query("ROLLBACK"); return nil,"insufficient" end
-    local coins=CMD.coins_get(uid)
-    query("COMMIT")
-    return coins
+    -- Not charged now: either this key was charged before, or the wallet is empty.
+    local old = query("SELECT uid FROM rtc_charge WHERE charge_key=" .. quote(key))
+    if not old[1] then return nil, "insufficient" end
+    if old[1].uid ~= uid then error("charge identity mismatch") end
+    return u.coins
   end)
   if not ok then
-    pcall(function() mysql:query("ROLLBACK") end)
     skynet.error("[rtc] wallet transaction failed")
-    return nil,"rtc_billing_failed"
+    return nil, "rtc_billing_failed"
   end
-  return balance,err
+  return balance, err
 end
 
 ---------------------------------------------------------------- friends
@@ -313,7 +397,7 @@ local function friendStatus(uid, fuid)
   if not mysql then
     return mem.friends[uid] and mem.friends[uid][fuid]
   end
-  local rows = mysql:query(("SELECT status FROM friend" ..
+  local rows = sql(("SELECT status FROM friend" ..
     " WHERE uid = %d AND fuid = %d"):format(uid, fuid))
   return rows[1] and rows[1].status
 end
@@ -324,7 +408,7 @@ local function friendSet(uid, fuid, status)
     mem.friends[uid][fuid] = status
     return
   end
-  mysql:query(("REPLACE INTO friend (uid, fuid, status) VALUES (%d, %d, %s)")
+  sql(("REPLACE INTO friend (uid, fuid, status) VALUES (%d, %d, %s)")
     :format(uid, fuid, quote(status)))
 end
 
@@ -333,30 +417,24 @@ local function friendDel(uid, fuid)
     if mem.friends[uid] then mem.friends[uid][fuid] = nil end
     return
   end
-  mysql:query(("DELETE FROM friend WHERE uid = %d AND fuid = %d")
+  sql(("DELETE FROM friend WHERE uid = %d AND fuid = %d")
     :format(uid, fuid))
 end
 
 --- Finds a user by numeric uid or exact name.
 function CMD.find_user(q)
-  if not mysql then
-    local n = tonumber(q)
-    if n and mem.users[n] then
-      return { uid = n, name = mem.users[n].name }
-    end
-    for uid, u in pairs(mem.users) do
-      if u.name == q then return { uid = uid, name = u.name } end
-    end
-    return nil
-  end
   local n = tonumber(q)
-  local rows
   if n then
-    rows = mysql:query(("SELECT uid, name FROM user WHERE uid = %d"):format(n))
-  else
-    rows = mysql:query("SELECT uid, name FROM user WHERE name = " .. quote(q)
-      .. " LIMIT 1")
+    local u = getUser(n)
+    return u and { uid = u.uid, name = u.name }
   end
+  -- Cached names may be newer than MySQL, so they are checked first.
+  for uid, u in pairs(users) do
+    if u.name == q then return { uid = uid, name = u.name } end
+  end
+  if not mysql then return nil end
+  local rows = mysql:query("SELECT uid, name FROM user WHERE name = " .. quote(q)
+    .. " LIMIT 1")
   return rows[1]
 end
 
@@ -396,7 +474,7 @@ end
 function CMD.friend_list(uid)
   local friends, requests = {}, {}
   local function nameOf(id)
-    local u = CMD.get_user(id)
+    local u = getUser(id)
     return u and u.name or ("Player" .. id)
   end
   if not mysql then
@@ -411,11 +489,11 @@ function CMD.friend_list(uid)
       end
     end
   else
-    local rows = mysql:query(("SELECT f.fuid AS uid, u.name FROM friend f" ..
+    local rows = sql(("SELECT f.fuid AS uid, u.name FROM friend f" ..
       " JOIN user u ON u.uid = f.fuid" ..
       " WHERE f.uid = %d AND f.status = 'accepted'"):format(uid))
     for _, r in ipairs(rows) do friends[#friends + 1] = r end
-    rows = mysql:query(("SELECT f.uid AS uid, u.name FROM friend f" ..
+    rows = sql(("SELECT f.uid AS uid, u.name FROM friend f" ..
       " JOIN user u ON u.uid = f.uid" ..
       " WHERE f.fuid = %d AND f.status = 'pending'"):format(uid))
     for _, r in ipairs(rows) do requests[#requests + 1] = r end
@@ -463,9 +541,9 @@ function CMD.daily_state(uid)
       claimed = h["claimed:" .. t.id] == 1,
     }
   end
-  local user = CMD.get_user(uid)
+  local user = getUser(uid)
   return {
-    coins = CMD.coins_get(uid),
+    coins = user and user.coins or 0,
     rating = user and user.rating or 0,
     level = user and user.level or 1,
     bonus = DAILY_BONUS,
@@ -600,6 +678,20 @@ skynet.start(function()
   else
     skynet.error("[db] MySQL connected")
   end
+
+  flushInterval = tonumber(skynet.getenv "db_flush_interval") or flushInterval
+  idleSeconds = tonumber(skynet.getenv "db_cache_idle") or idleSeconds
+  skynet.fork(function()
+    while true do
+      skynet.sleep(flushInterval)
+      -- Inside the queue: never lands in the middle of another command's transaction.
+      local ok, err = pcall(serialize, function()
+        flush()
+        dropIdle()
+      end)
+      if not ok then skynet.error("[db] write-back failed, will retry: " .. tostring(err)) end
+    end
+  end)
 
   skynet.dispatch("lua", function(_, _, cmd, ...)
     skynet.retpack(serialize(CMD[cmd], ...))
